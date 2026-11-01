@@ -949,8 +949,25 @@ function liveWindow() {
 
 function applyWindow(chart, win) {
     if (!chart) return;
-    chart.options.scales.x.min = win.min;
-    chart.options.scales.x.max = win.max;
+    // Clamp the requested window to the data range so a range wider than the
+    // available history (e.g. "1wk" with only a couple of days) still fills
+    // the chart instead of showing empty space.
+    const lim = chart.options.plugins.zoom.limits.x;
+    let min = win.min, max = win.max;
+    if (lim && typeof lim.min === 'number') min = Math.max(min, lim.min);
+    if (lim && typeof lim.max === 'number') max = Math.min(max, lim.max);
+    chart.options.scales.x.min = min;
+    chart.options.scales.x.max = max;
+}
+
+// Bound pan/zoom-out to the actual data range, so the furthest you can zoom
+// out is the data filling the chart edge-to-edge (no empty space beyond the
+// first/last point). Refreshed each cycle as the 7-day window shifts.
+function applyDataLimits(chart, data) {
+    if (!chart || !data.length) return;
+    const lim = chart.options.plugins.zoom.limits.x;
+    lim.min = data[0].timestamp * 1000;
+    lim.max = data[data.length - 1].timestamp * 1000;
 }
 
 function updateCharts(history) {
@@ -989,6 +1006,8 @@ function updateCharts(history) {
         chargeChart = new Chart(document.getElementById('chargeChart'), {
             type: 'line', data: { datasets: chargeDatasets(data) }, options: chargeOpts,
         });
+        applyDataLimits(powerChart, data);
+        applyDataLimits(chargeChart, data);
         return;
     }
 
@@ -997,6 +1016,10 @@ function updateCharts(history) {
     powerChart.data.datasets.forEach((ds, i) => { ds.data = pds[i].data; });
     const cds = chargeDatasets(data);
     chargeChart.data.datasets.forEach((ds, i) => { ds.data = cds[i].data; });
+
+    // Keep the pan/zoom bounds in step with the (shifting) data range.
+    applyDataLimits(powerChart, data);
+    applyDataLimits(chargeChart, data);
 
     // Only slide the window forward if the user hasn't panned/zoomed away.
     if (liveFollow) {
