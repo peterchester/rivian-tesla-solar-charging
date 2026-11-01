@@ -680,7 +680,7 @@ canvas {
         <button class="range-btn" data-hours="24" onclick="setTimeRange(24)">24h</button>
         <button class="range-btn" data-hours="168" onclick="setTimeRange(168)">1wk</button>
     </div>
-    <div class="chart-hint">Drag to scroll back · pinch or Ctrl+scroll to zoom · tap a range to reset · 7 days</div>
+    <div class="chart-hint">Drag or two-finger swipe to pan · pinch or Ctrl+scroll to zoom · tap a range to reset</div>
 
     <div class="chart-section">
         <h2>Power Flow</h2>
@@ -970,6 +970,19 @@ function applyDataLimits(chart, data) {
     lim.max = data[data.length - 1].timestamp * 1000;
 }
 
+// Two-finger horizontal scroll (trackpad) pans the chart in time. Vertical
+// scroll is left alone so the page still scrolls when the pointer is over a
+// chart, and Ctrl+scroll stays reserved for the zoom plugin.
+function enableWheelPan(chart) {
+    chart.canvas.addEventListener('wheel', (e) => {
+        if (e.ctrlKey) return;                                 // zoom gesture
+        if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;  // vertical → let the page scroll
+        e.preventDefault();                                    // also stops the browser back/forward swipe
+        liveFollow = false;
+        chart.pan({ x: -e.deltaX }, undefined, 'default');     // scroll right → later in time
+    }, { passive: false });
+}
+
 function updateCharts(history) {
     // Load the full retained history (~7 days); what's visible is controlled
     // by the x-axis window so the user can pan/zoom to any past span.
@@ -1008,6 +1021,8 @@ function updateCharts(history) {
         });
         applyDataLimits(powerChart, data);
         applyDataLimits(chargeChart, data);
+        enableWheelPan(powerChart);
+        enableWheelPan(chargeChart);
         return;
     }
 
