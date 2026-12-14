@@ -77,26 +77,25 @@ if (isset($_GET['api'])) {
             break;
 
         case 'mfa_status':
-            $mfaPending = false;
+            // A pending-OTP file exists only while re-authentication is needed;
+            // the cron keeps it until the OTP is entered (or it renews on its
+            // own). So its presence drives a persistent "re-auth needed" banner,
+            // and its age tells us whether the last code is still enterable.
+            // (We deliberately do NOT infer this from the session file's age:
+            // silent renewal keeps that timestamp fresh, so it can't tell a live
+            // session from a dead one.)
+            $otpFresh = false;      // a recently sent code the user can still enter
+            $reauthNeeded = false;  // re-login required; keep the banner up until resolved
             if (file_exists("$baseDir/rivian_mfa_pending.json")) {
+                $reauthNeeded = true;
                 $mfa = json_decode(file_get_contents("$baseDir/rivian_mfa_pending.json"), true);
-                // Show MFA panel for up to 10 minutes (gives time to check phone and enter code)
                 if ($mfa && (time() - ($mfa['created_at'] ?? 0)) < 600) {
-                    $mfaPending = true;
-                }
-            }
-            // Also check if session is missing/expired
-            $sessionValid = false;
-            if (file_exists("$baseDir/rivian_session.json")) {
-                $sess = json_decode(file_get_contents("$baseDir/rivian_session.json"), true);
-                if ($sess && !empty($sess['u_sess'])) {
-                    $age = time() - ($sess['created_at'] ?? 0);
-                    $sessionValid = $age < 86400 * 6;
+                    $otpFresh = true;
                 }
             }
             echo json_encode([
-                'mfa_pending'   => $mfaPending,
-                'session_valid' => $sessionValid,
+                'mfa_pending'   => $otpFresh,     // back-compat: a fresh code → show the input
+                'reauth_needed' => $reauthNeeded, // persistent banner until re-auth succeeds
             ]);
             break;
 
@@ -1093,17 +1092,18 @@ async function checkMfa() {
         const desc = document.getElementById('mfaDesc');
 
         if (data.mfa_pending) {
+            // A freshly sent code the user can still enter.
             panel.classList.add('visible');
-            // Show input field for fresh challenges, resend button for expired ones
             inputRow.style.display = 'flex';
             resendRow.style.display = 'none';
             desc.textContent = 'An OTP code has been sent to your phone/email. Enter it below to restore the connection.';
-        } else if (!data.session_valid) {
-            // Session expired but no pending MFA (challenge expired or not yet triggered)
+        } else if (data.reauth_needed) {
+            // Re-auth is required but the last code has expired. Keep the banner
+            // up (it stays until re-auth actually succeeds) and offer a new code.
             panel.classList.add('visible');
             inputRow.style.display = 'none';
             resendRow.style.display = 'block';
-            desc.textContent = 'Rivian session has expired. Click below to request a new OTP code.';
+            desc.textContent = 'Your Rivian OTP code has expired. Request a new one to restore the connection.';
         } else {
             panel.classList.remove('visible');
             document.getElementById('mfaStatus').textContent = '';

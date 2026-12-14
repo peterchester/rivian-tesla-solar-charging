@@ -70,6 +70,13 @@ const HISTORY_FILE   = __DIR__ . '/charge_history.json';
 const MODE_FILE      = __DIR__ . '/charge_mode.json';
 const MFA_FILE       = __DIR__ . '/rivian_mfa_pending.json';
 
+// When the session is dead and can't be renewed silently, we need the user to
+// enter an OTP. Rivian OTP codes expire after ~10 min, so once a pending
+// challenge is older than this we send a fresh code (and a fresh notification)
+// instead of waiting forever on an expired one. Capped to avoid spamming OTP
+// texts while the dashboard is unattended.
+const RIVIAN_REAUTH_INTERVAL = 3600; // seconds between automatic OTP re-sends
+
 const RIVIAN_GQL_URL      = 'https://rivian.com/api/gql/gateway/graphql';
 const RIVIAN_CHRG_GQL_URL = 'https://rivian.com/api/gql/chrg/user/graphql';
 // Endpoint used for the silent token-renewal (loginWithToken) flow.
@@ -819,6 +826,9 @@ function rivianRenewSession(array $rivConfig, array $oldSession): ?array
     ];
 
     rivianSaveSession($session);
+    // If a re-auth challenge was outstanding, the session is healthy again now,
+    // so clear it to drop the dashboard's "re-auth needed" banner.
+    if (file_exists(MFA_FILE)) unlink(MFA_FILE);
     logMsg('INFO', "Rivian session renewed silently via loginWithToken (no OTP needed)");
 
     return $session;
@@ -1261,46 +1271,55 @@ function runOnce(array $config): void
             $renewed = rivianRenewSession($rivConfig, $session);
             if ($renewed) {
                 $session = $renewed;
-                $vehicleBattery = rivianGetVehicleBattery($session, $rivConfig['vehicle_id']);
-            } else {
-                // Silent renewal unavailable/failed → force full re-auth (OTP) below.
+                $authFailed = false;
+                $vehicleBattery = rivianGetVehicleBattery($session, $rivConfig['vehicle_id'], $authFailed);
+            }
+            // If renewal failed, or the renewed session still can't authenticate,
+            // the session is truly dead → force the full re-auth (OTP) path below.
+            if ($vehicleBattery === null && $authFailed) {
                 $session = null;
             }
         }
     }
 
     if (!$session) {
-        // Check if there's already a pending MFA challenge. If so, don't trigger
-        // another one (which would spam the user with OTP texts). Just wait for
-        // the user to complete MFA via the dashboard or click "Resend OTP".
+        // The session is dead and couldn't be renewed silently, so the user has
+        // to enter an OTP. A pending challenge is only good while the code is
+        // fresh; once it's older than RIVIAN_REAUTH_INTERVAL we send a new code
+        // (and a new notification) rather than waiting forever on a dead one.
         if (file_exists(MFA_FILE)) {
-            logMsg('INFO', "Rivian session expired, MFA pending. Waiting for OTP via dashboard.");
-            appendHistory([
-                'mode'          => $mode,
-                'target_amps'   => 0,
-                'charging'      => false,
-                'status'        => 'Error',
-                'charger_state' => 'unknown',
-                'solar_w'       => $liveData['solar_w'] ?? null,
-                'grid_w'        => $liveData['grid_w'] ?? null,
-                'battery_w'     => $liveData['battery_w'] ?? null,
-                'load_w'        => $liveData['load_w'] ?? null,
-                'powerwall_pct' => $liveData['battery_pct'] ?? null,
-                'rivian_pct'    => null,
-                'rivian_limit'  => null,
-            ]);
-            return;
+            $mfa = json_decode(file_get_contents(MFA_FILE), true);
+            $mfaAge = time() - ($mfa['created_at'] ?? 0);
+            if ($mfa && $mfaAge < RIVIAN_REAUTH_INTERVAL) {
+                logMsg('INFO', "Rivian re-auth pending; OTP sent {$mfaAge}s ago. Waiting for entry via dashboard.");
+                appendHistory([
+                    'mode'          => $mode,
+                    'target_amps'   => 0,
+                    'charging'      => false,
+                    'status'        => 'Auth',
+                    'charger_state' => 'unknown',
+                    'solar_w'       => $liveData['solar_w'] ?? null,
+                    'grid_w'        => $liveData['grid_w'] ?? null,
+                    'battery_w'     => $liveData['battery_w'] ?? null,
+                    'load_w'        => $liveData['load_w'] ?? null,
+                    'powerwall_pct' => $liveData['battery_pct'] ?? null,
+                    'rivian_pct'    => null,
+                    'rivian_limit'  => null,
+                ]);
+                return;
+            }
+            logMsg('INFO', "Pending Rivian OTP is stale ({$mfaAge}s); requesting a fresh code.");
         }
 
-        logMsg('INFO', "No valid Rivian session found, authenticating...");
+        logMsg('INFO', "Rivian re-authentication required; sending OTP to dashboard...");
         $session = rivianAuthenticate($rivConfig, false); // non-interactive, MFA goes to dashboard
         if (!$session) {
-            logMsg('ERROR', "Rivian session expired. Enter OTP code via the web dashboard.");
+            logMsg('ERROR', "Rivian OTP sent. Enter the code via the web dashboard to restore charging.");
             appendHistory([
                 'mode'          => $mode,
                 'target_amps'   => 0,
                 'charging'      => false,
-                'status'        => 'Error',
+                'status'        => 'Auth',
                 'charger_state' => 'unknown',
                 'solar_w'       => $liveData['solar_w'] ?? null,
                 'grid_w'        => $liveData['grid_w'] ?? null,
